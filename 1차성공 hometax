@@ -1,0 +1,1281 @@
+import undetected_chromedriver as uc
+from selenium.webdriver.common.by import By
+from selenium.webdriver.support.ui import WebDriverWait, Select
+from selenium.webdriver.support import expected_conditions as EC
+from selenium.common.exceptions import TimeoutException, NoSuchElementException
+from selenium.webdriver.common.keys import Keys
+import time
+import os
+import shutil
+import re
+import glob
+from datetime import datetime
+from tkinter import Tk, filedialog, messagebox
+import openpyxl
+import pandas as pd
+
+# === 설정 ===
+class Config:
+    def __init__(self):
+        self.download_base_dir = self.get_download_directory()
+        self.excel_file_path = None
+        self.sheet_name = "한국공항 매입 세금계산서 목록"  # 홈택스에서 받은 정확한 값이 있는 시트
+        
+    def get_download_directory(self):
+        """다운로드 디렉토리 설정"""
+        print("📁 세금계산서 PDF 저장 폴더를 선택하세요...")
+        Tk().withdraw()
+        download_dir = filedialog.askdirectory(title="세금계산서 PDF 저장 위치 선택")
+        if not download_dir:
+            # 기본값으로 Downloads 폴더 사용
+            download_dir = os.path.join(os.path.expanduser("~"), "Downloads")
+            print(f"⚠️ 기본 다운로드 폴더 사용: {download_dir}")
+        else:
+            print(f"✅ 저장 폴더 설정: {download_dir}")
+        return download_dir
+
+def debug_log(message, level="INFO"):
+    """디버깅 로그 출력"""
+    timestamp = datetime.now().strftime("%H:%M:%S")
+    print(f"[{timestamp}] {level}: {message}")
+
+class ExcelManager:
+    """엑셀 파일 관리 클래스"""
+    
+    def __init__(self):
+        self.workbook = None
+        self.sheet = None
+        
+    def load_excel_file(self):
+        """엑셀 파일 선택 및 로드"""
+        print("📊 세금계산서 목록이 있는 엑셀 파일을 선택하세요...")
+        Tk().withdraw()
+        file_path = filedialog.askopenfilename(
+            title="엑셀 파일 선택",
+            filetypes=[
+                ("Excel files", "*.xlsx *.xls"),
+                ("All files", "*.*")
+            ]
+        )
+        
+        if not file_path:
+            debug_log("❌ 엑셀 파일이 선택되지 않았습니다.", "ERROR")
+            return None
+            
+        debug_log(f"✅ 엑셀 파일 선택: {file_path}", "INFO")
+        return file_path
+    
+    def get_tax_data_from_excel(self, file_path, sheet_name):
+        """엑셀 파일에서 세금계산서 데이터 추출
+        
+        중요: "한국공항 매입 세금계산서 목록" 시트의 데이터는 
+        홈택스에서 받은 정확한 세금계산서 값입니다.
+        """
+        try:
+            # openpyxl로 엑셀 파일 읽기
+            debug_log("📖 엑셀 파일 읽는 중...", "INFO")
+            debug_log("💡 '한국공항 매입 세금계산서 목록' 시트의 정확한 값을 사용합니다", "INFO")
+            
+            # pandas를 사용하여 더 유연하게 읽기
+            try:
+                # 모든 시트 이름 확인
+                xl_file = pd.ExcelFile(file_path)
+                available_sheets = xl_file.sheet_names
+                debug_log(f"📋 사용 가능한 시트: {available_sheets}", "DEBUG")
+                
+                # 시트 이름 찾기 (부분 일치 허용)
+                target_sheet = None
+                for sheet in available_sheets:
+                    if sheet_name in sheet or sheet in sheet_name:
+                        target_sheet = sheet
+                        break
+                    # "매입" 또는 "세금계산서"가 포함된 시트도 찾기
+                    elif "매입" in sheet and "세금계산서" in sheet:
+                        target_sheet = sheet
+                        debug_log(f"💡 유사한 시트 발견: {sheet}", "INFO")
+                        break
+                
+                if not target_sheet:
+                    # 시트를 찾을 수 없으면 첫 번째 시트 사용
+                    target_sheet = available_sheets[0]
+                    debug_log(f"⚠️ '{sheet_name}' 시트를 찾을 수 없어 '{target_sheet}' 시트 사용", "WARN")
+                
+                # 엑셀 데이터 읽기 (J열부터 M열)
+                df = pd.read_excel(file_path, sheet_name=target_sheet, usecols="J:M")
+                
+                # 컬럼명 확인 및 정리
+                debug_log(f"📊 컬럼명: {df.columns.tolist()}", "DEBUG")
+                
+                # 헤더가 없거나 이상한 경우 처리
+                if len(df.columns) >= 4:
+                    # J, K, L, M 순서로 컬럼명 지정
+                    df.columns = ['Supplier', 'InvoiceAmount', 'LineAmount', 'Tax']
+                else:
+                    debug_log("❌ 엑셀 파일에 충분한 컬럼이 없습니다.", "ERROR")
+                    return []
+                
+                # 빈 행 제거
+                df = df.dropna(how='all')
+                
+                # 데이터 파싱
+                tax_data = []
+                for idx, row in df.iterrows():
+                    try:
+                        # 빈 데이터 스킵
+                        if pd.isna(row['Supplier']) or pd.isna(row['InvoiceAmount']):
+                            continue
+                        
+                        supplier = str(row['Supplier']).strip()
+                        invoice_amount = self.parse_amount(row['InvoiceAmount'])
+                        line_amount = self.parse_amount(row['LineAmount'])
+                        tax = self.parse_amount(row['Tax'])
+                        
+                        if supplier and invoice_amount > 0:
+                            tax_data.append({
+                                'row': idx + 2,  # 엑셀 행 번호 (1-based + 헤더)
+                                'supplier': supplier,
+                                'invoice_amount': invoice_amount,
+                                'line_amount': line_amount,
+                                'tax': tax
+                            })
+                            debug_log(f"✅ 데이터 추가: {supplier} - 합계 {invoice_amount:,}원 (공급가 {line_amount:,}원 + 세액 {tax:,}원)", "DEBUG")
+                    except Exception as e:
+                        debug_log(f"⚠️ {idx+2}행 데이터 파싱 오류: {e}", "WARN")
+                        continue
+                
+                debug_log(f"✅ 총 {len(tax_data)}개 세금계산서 데이터 로드 완료", "INFO")
+                return tax_data
+                
+            except Exception as e:
+                debug_log(f"❌ pandas로 읽기 실패, openpyxl 시도: {e}", "WARN")
+                
+                # openpyxl로 대체 시도
+                workbook = openpyxl.load_workbook(file_path, data_only=True)
+                
+                # 시트 찾기
+                if sheet_name in workbook.sheetnames:
+                    sheet = workbook[sheet_name]
+                else:
+                    # 부분 일치로 시트 찾기
+                    sheet = None
+                    for ws_name in workbook.sheetnames:
+                        if sheet_name in ws_name or ws_name in sheet_name:
+                            sheet = workbook[ws_name]
+                            debug_log(f"✅ 시트 발견: {ws_name}", "INFO")
+                            break
+                    
+                    if not sheet:
+                        sheet = workbook.active
+                        debug_log(f"⚠️ 기본 시트 사용: {sheet.title}", "WARN")
+                
+                # J열(10)부터 M열(13)까지 데이터 읽기
+                tax_data = []
+                for row_num in range(2, sheet.max_row + 1):  # 헤더 제외
+                    supplier = sheet.cell(row=row_num, column=10).value  # J열
+                    invoice_amount = sheet.cell(row=row_num, column=11).value  # K열
+                    line_amount = sheet.cell(row=row_num, column=12).value  # L열
+                    tax = sheet.cell(row=row_num, column=13).value  # M열
+                    
+                    if supplier and invoice_amount:
+                        tax_data.append({
+                            'row': row_num,
+                            'supplier': str(supplier).strip(),
+                            'invoice_amount': self.parse_amount(invoice_amount),
+                            'line_amount': self.parse_amount(line_amount),
+                            'tax': self.parse_amount(tax)
+                        })
+                
+                workbook.close()
+                debug_log(f"✅ openpyxl로 {len(tax_data)}개 데이터 로드", "INFO")
+                return tax_data
+                
+        except Exception as e:
+            debug_log(f"❌ 엑셀 파일 읽기 실패: {e}", "ERROR")
+            return []
+    
+    def parse_amount(self, value):
+        """금액 문자열을 숫자로 변환"""
+        if pd.isna(value) or value is None:
+            return 0
+        
+        # 이미 숫자인 경우
+        if isinstance(value, (int, float)):
+            return int(value)
+        
+        # 문자열인 경우
+        try:
+            # 숫자가 아닌 문자 제거 (쉼표, 원, 공백 등)
+            clean_value = re.sub(r'[^\d.-]', '', str(value))
+            return int(float(clean_value)) if clean_value else 0
+        except:
+            return 0
+
+class TaxInvoiceAutomation:
+    """세금계산서 PDF 자동화 클래스"""
+    
+    def __init__(self, config):
+        self.config = config
+        self.driver = None
+        self.wait = None
+        self.excel_manager = ExcelManager()
+        self.processed_invoices = set()  # 이미 처리한 세금계산서 추적
+        
+    def setup_chrome_driver(self, use_existing_profile=False):
+        """Chrome 드라이버 설정"""
+        options = uc.ChromeOptions()
+        
+        # 기존 Chrome 프로필 사용 (공인인증서 유지)
+        if use_existing_profile:
+            # Windows 기본 Chrome 프로필 경로
+            user_data_dir = os.path.join(os.environ['LOCALAPPDATA'], 'Google', 'Chrome', 'User Data')
+            if os.path.exists(user_data_dir):
+                options.add_argument(f'--user-data-dir={user_data_dir}')
+                options.add_argument('--profile-directory=Default')
+                debug_log("✅ 기존 Chrome 프로필 사용 (공인인증서 유지)", "INFO")
+        
+        # 봇 감지 우회 설정
+        options.add_argument('--disable-blink-features=AutomationControlled')
+        options.add_argument('--no-sandbox')
+        options.add_argument('--disable-dev-shm-usage')
+        options.add_argument('--disable-web-security')
+        options.add_argument('--disable-features=IsolateOrigins,site-per-process')
+        
+        # 다운로드 설정 개선
+        prefs = {
+            "download.default_directory": self.config.download_base_dir,
+            "download.prompt_for_download": False,  # 다운로드 프롬프트 비활성화
+            "download.directory_upgrade": True,
+            "safebrowsing.enabled": True,
+            "safebrowsing_for_trusted_sources_enabled": False,
+            "profile.default_content_setting_values.automatic_downloads": 1,  # 자동 다운로드 허용
+            "plugins.always_open_pdf_externally": True,  # PDF를 브라우저에서 열지 않고 다운로드
+            "credentials_enable_service": False,
+            "profile.password_manager_enabled": False
+        }
+        options.add_experimental_option("prefs", prefs)
+        
+        # 추가 Chrome 옵션
+        options.add_experimental_option("excludeSwitches", ["enable-automation"])
+        options.add_experimental_option('useAutomationExtension', False)
+        
+        # 실제 Chrome 버전으로 위장
+        options.add_argument('--user-agent=Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36')
+        
+        try:
+            self.driver = uc.Chrome(options=options, version_main=None)  # 자동 버전 감지
+        except Exception as e:
+            debug_log(f"⚠️ Chrome 프로필 로드 실패, 새 프로필 사용: {e}", "WARN")
+            # 프로필 로드 실패 시 새 프로필로 재시도
+            options = uc.ChromeOptions()
+            options.add_argument('--disable-blink-features=AutomationControlled')
+            options.add_experimental_option("prefs", prefs)
+            # excludeSwitches는 undetected_chromedriver가 자동 처리하므로 제거
+            self.driver = uc.Chrome(options=options)
+        
+        # Chrome 명령어로 다운로드 동작 설정
+        self.driver.execute_cdp_cmd("Page.setDownloadBehavior", {
+            "behavior": "allow",
+            "downloadPath": self.config.download_base_dir
+        })
+        
+        # JavaScript 실행으로 추가 위장
+        self.driver.execute_script("Object.defineProperty(navigator, 'webdriver', {get: () => undefined})")
+        
+        self.wait = WebDriverWait(self.driver, 20)
+        debug_log("✅ Chrome 드라이버 초기화 완료", "INFO")
+    
+    def close_popup(self):
+        """팝업창 닫기 (홈택스 특화)"""
+        try:
+            debug_log("🔒 팝업창 닫기 시도...", "DEBUG")
+            
+            # 닫기 버튼 선택자들 (홈택스 특화)
+            close_selectors = [
+                # 제공된 선택자
+                "#mf_txppWframe_UTEETBDA38_wframe_trigger1",
+                # 일반적인 닫기 버튼 선택자들
+                "input[value='닫기']",
+                "button[value='닫기']",
+                "input[type='button'][value='닫기']",
+                "*[id*='trigger'][value='닫기']",
+                # 홈택스 특화 선택자들
+                ".btn_close",
+                "[class*='close']",
+                "[title='닫기']",
+                "[alt='닫기']",
+                "img[alt='닫기']",
+                "[onclick*='close']",
+                "[onclick*='Close']"
+            ]
+            
+            # 먼저 활성 팝업/모달 찾기
+            popup_selectors = [
+                "[class*='popup']:visible",
+                "[class*='modal']:visible",
+                "[class*='layer']:visible",
+                "div[id*='popup']",
+                "div[id*='modal']"
+            ]
+            
+            # 팝업이 있는지 확인
+            popup_exists = False
+            for selector in popup_selectors:
+                try:
+                    popup = self.driver.find_element(By.CSS_SELECTOR, selector)
+                    if popup.is_displayed():
+                        popup_exists = True
+                        debug_log("📋 팝업창 감지됨", "DEBUG")
+                        break
+                except:
+                    continue
+            
+            # 닫기 버튼 찾아서 클릭
+            for selector in close_selectors:
+                try:
+                    # 여러 닫기 버튼이 있을 수 있으므로 모두 찾기
+                    close_buttons = self.driver.find_elements(By.CSS_SELECTOR, selector)
+                    
+                    for close_button in close_buttons:
+                        if close_button.is_displayed() and close_button.is_enabled():
+                            try:
+                                close_button.click()
+                                debug_log("✅ 팝업창 닫기 성공", "DEBUG")
+                                time.sleep(1)
+                                return True
+                            except:
+                                # JavaScript로 클릭 재시도
+                                self.driver.execute_script("arguments[0].click();", close_button)
+                                debug_log("✅ 팝업창 닫기 성공 (JS)", "DEBUG")
+                                time.sleep(1)
+                                return True
+                except:
+                    continue
+            
+            # 닫기 버튼을 못 찾으면 ESC 키 시도
+            if popup_exists:
+                debug_log("⌨️ ESC 키로 팝업 닫기 시도...", "DEBUG")
+                try:
+                    from selenium.webdriver.common.action_chains import ActionChains
+                    actions = ActionChains(self.driver)
+                    actions.send_keys(Keys.ESCAPE).perform()
+                    time.sleep(1)
+                    debug_log("✅ ESC 키로 팝업 닫기 성공", "DEBUG")
+                    return True
+                except:
+                    pass
+            
+            debug_log("❌ 닫기 버튼을 찾을 수 없음", "WARN")
+            return False
+            
+        except Exception as e:
+            debug_log(f"❌ 팝업창 닫기 실패: {e}", "ERROR")
+            return False
+    
+    def navigate_pages(self, tax_data):
+        """모든 페이지를 순회하며 세금계산서 처리"""
+        try:
+            total_processed = 0
+            current_page = 1
+            visited_pages = set()  # 방문한 페이지 추적
+            consecutive_empty_pages = 0  # 연속으로 빈 페이지 카운트
+            
+            while True:
+                debug_log(f"\n📄 === {current_page} 페이지 처리 시작 ===", "INFO")
+                
+                # 이미 방문한 페이지인지 확인 (순환 감지)
+                if current_page in visited_pages:
+                    debug_log("🔄 이미 방문한 페이지입니다. 순환 감지, 종료합니다.", "WARN")
+                    break
+                
+                visited_pages.add(current_page)
+                
+                # 현재 페이지에서 테이블 헤더 찾기
+                headers_map = self.find_table_headers()
+                if not headers_map:
+                    debug_log("❌ 테이블 헤더를 찾을 수 없습니다", "ERROR")
+                    break
+                
+                # 현재 페이지에서 매칭되는 행 찾기
+                unprocessed_data = [item for item in tax_data 
+                                   if f"{item['supplier']}_{item['invoice_amount']}" not in self.processed_invoices]
+                
+                if not unprocessed_data:
+                    debug_log("✅ 모든 세금계산서 처리 완료", "INFO")
+                    break
+                
+                matching_rows = self.find_matching_rows(unprocessed_data, headers_map)
+                
+                if matching_rows:
+                    debug_log(f"📊 현재 페이지에서 {len(matching_rows)}개 매칭 발견", "INFO")
+                    consecutive_empty_pages = 0  # 매칭 발견 시 초기화
+                    
+                    # 각 매칭된 세금계산서 처리
+                    for i, match_item in enumerate(matching_rows, 1):
+                        debug_log(f"🔄 현재 페이지 진행: {i}/{len(matching_rows)}", "INFO")
+                        
+                        if self.process_tax_invoice(match_item):
+                            total_processed += 1
+                            # 처리된 항목 기록
+                            tax_item = match_item['tax_data']
+                            self.processed_invoices.add(f"{tax_item['supplier']}_{tax_item['invoice_amount']}")
+                            time.sleep(2)  # 서버 부하 방지
+                        else:
+                            debug_log(f"❌ {i}번째 세금계산서 처리 실패", "ERROR")
+                else:
+                    debug_log("📊 현재 페이지에 매칭되는 항목 없음", "INFO")
+                    consecutive_empty_pages += 1
+                    
+                    # 연속 5페이지 이상 매칭이 없으면 종료
+                    if consecutive_empty_pages >= 5:
+                        debug_log("📋 연속 5페이지 이상 매칭 항목 없음, 검색 종료", "INFO")
+                        break
+                
+                # 다음 페이지로 이동
+                has_next = self.go_to_next_page(current_page)
+                if not has_next:
+                    debug_log("📋 마지막 페이지 도달 또는 페이지 이동 실패", "INFO")
+                    break
+                
+                # 페이지 번호 업데이트 (순환 감지를 위해)
+                # 실제 페이지 번호를 확인하는 로직
+                actual_page = self.get_current_page_number()
+                if actual_page and actual_page < current_page:
+                    debug_log(f"⚠️ 페이지가 역행했습니다 ({current_page} → {actual_page}). 마지막 페이지일 가능성", "WARN")
+                    break
+                
+                current_page = actual_page if actual_page else current_page + 1
+                time.sleep(3)  # 페이지 로드 대기
+            
+            return total_processed
+            
+        except Exception as e:
+            debug_log(f"❌ 페이지 순회 중 오류: {e}", "ERROR")
+            return total_processed
+    
+    def go_to_next_page(self, current_page):
+        """다음 페이지로 이동 (홈택스 특화)"""
+        try:
+            next_page = current_page + 1
+            debug_log(f"📖 {next_page} 페이지로 이동 시도...", "DEBUG")
+            
+            # 홈택스 페이지네이션 다양한 선택자
+            page_selectors = [
+                # 제공된 선택자들
+                f"#mf_txppWframe_pglNavi_page_{next_page}",
+                f"a[data-index='{next_page}']",
+                f"a[title='{next_page}']",
+                # 홈택스 일반적인 페이지네이션
+                f"a:contains('{next_page}')",
+                f"span:contains('{next_page}')",
+                f"[onclick*='page'][onclick*='{next_page}']",
+                f"[href*='page={next_page}']"
+            ]
+            
+            # 다음 페이지 버튼 직접 찾기
+            next_button_selectors = [
+                "a:contains('다음')",
+                "button:contains('다음')",
+                "[title='다음']",
+                "[alt='다음']",
+                ".next", 
+                "[class*='next']"
+            ]
+            
+            # 먼저 페이지 번호 버튼 찾기
+            for selector in page_selectors:
+                try:
+                    if selector.startswith('a:contains') or selector.startswith('span:contains'):
+                        # jQuery 스타일 선택자는 XPath로 변환
+                        elements = self.driver.find_elements(By.XPATH, f"//a[contains(text(), '{next_page}')] | //span[contains(text(), '{next_page}')]")
+                        for elem in elements:
+                            if elem.text.strip() == str(next_page):
+                                page_button = elem
+                                break
+                    else:
+                        page_button = self.driver.find_element(By.CSS_SELECTOR, selector)
+                    
+                    if page_button.is_displayed() and page_button.is_enabled():
+                        # 비활성화된 버튼인지 확인
+                        class_attr = page_button.get_attribute('class') or ''
+                        if 'disabled' in class_attr or 'inactive' in class_attr:
+                            debug_log("📋 비활성화된 페이지 버튼 (마지막 페이지)", "INFO")
+                            return False
+                        
+                        self.driver.execute_script("arguments[0].scrollIntoView(true);", page_button)
+                        time.sleep(1)
+                        
+                        # 클릭 시도
+                        try:
+                            page_button.click()
+                        except:
+                            # JavaScript로 클릭 재시도
+                            self.driver.execute_script("arguments[0].click();", page_button)
+                        
+                        debug_log(f"✅ {next_page} 페이지로 이동 성공", "DEBUG")
+                        return True
+                except:
+                    continue
+            
+            # 페이지 번호 버튼을 못 찾으면 '다음' 버튼 찾기
+            debug_log("📖 페이지 번호 버튼을 찾을 수 없어 '다음' 버튼 검색...", "DEBUG")
+            for selector in next_button_selectors:
+                try:
+                    if selector.startswith('a:contains') or selector.startswith('button:contains'):
+                        elements = self.driver.find_elements(By.XPATH, "//a[contains(text(), '다음')] | //button[contains(text(), '다음')]")
+                        for next_button in elements:
+                            if next_button.is_displayed() and next_button.is_enabled():
+                                self.driver.execute_script("arguments[0].scrollIntoView(true);", next_button)
+                                time.sleep(1)
+                                next_button.click()
+                                debug_log("✅ '다음' 버튼으로 페이지 이동 성공", "DEBUG")
+                                return True
+                    else:
+                        next_button = self.driver.find_element(By.CSS_SELECTOR, selector)
+                        if next_button.is_displayed() and next_button.is_enabled():
+                            next_button.click()
+                            debug_log("✅ '다음' 버튼으로 페이지 이동 성공", "DEBUG")
+                            return True
+                except:
+                    continue
+            
+            debug_log("❌ 다음 페이지 버튼을 찾을 수 없음 (마지막 페이지일 가능성)", "INFO")
+            return False
+            
+        except Exception as e:
+            debug_log(f"❌ 페이지 이동 실패: {e}", "ERROR")
+            return False
+    
+    def find_table_headers(self):
+        """테이블 헤더 찾기 (홈택스 특화)"""
+        try:
+            # 홈택스 테이블 구조에 맞춘 헤더 찾기
+            headers_map = {}
+            
+            # 홈택스는 다양한 테이블 구조를 가질 수 있음
+            header_mappings = {
+                '상호': ['상호', '공급자명', '거래처명', '공급자'],
+                '합계금액': ['합계금액', '합계', '총액', '공급가액+세액'],
+                '공급가액': ['공급가액', '공급가', '과세표준'],
+                '세액': ['세액', '부가세', '부가가치세']
+            }
+            
+            # 다양한 선택자로 헤더 찾기
+            header_selectors = [
+                "th",  # 일반 테이블 헤더
+                "td.header",  # 헤더로 사용되는 td
+                "[class*='header']",  # header가 포함된 클래스
+                "[class*='title']"  # title이 포함된 클래스
+            ]
+            
+            all_headers = []
+            for selector in header_selectors:
+                headers = self.driver.find_elements(By.CSS_SELECTOR, selector)
+                all_headers.extend(headers)
+            
+            # 헤더 텍스트와 인덱스 매핑
+            for idx, header in enumerate(all_headers):
+                header_text = header.text.strip()
+                if not header_text:
+                    continue
+                    
+                # 매핑된 헤더 찾기
+                for key, variations in header_mappings.items():
+                    if any(var in header_text for var in variations):
+                        # 컬럼 인덱스 찾기
+                        col_index = header.get_attribute('data-colindex') or \
+                                   header.get_attribute('cellIndex') or \
+                                   str(idx)
+                        headers_map[key] = int(col_index) if col_index.isdigit() else idx
+                        debug_log(f"✅ 헤더 발견: {key} = {header_text} (인덱스: {headers_map[key]})", "DEBUG")
+                        break
+            
+            # 필수 헤더 확인 - 상세보기는 제외 (행 더블클릭 사용)
+            required_headers = ['상호', '합계금액']
+            missing_headers = [h for h in required_headers if h not in headers_map]
+            
+            if missing_headers:
+                debug_log(f"⚠️ 일부 헤더 누락: {missing_headers}", "WARN")
+                return None
+                
+            debug_log(f"✅ 필수 헤더 발견: {headers_map}", "INFO")
+            debug_log("💡 홈택스는 행 더블클릭으로 상세조회 가능", "INFO")
+            return headers_map
+            
+        except Exception as e:
+            debug_log(f"❌ 헤더 찾기 실패: {e}", "ERROR")
+            return None
+    
+    def find_matching_rows(self, tax_data, headers_map):
+        """데이터와 매칭되는 테이블 행 찾기 (홈택스 특화)"""
+        try:
+            matching_rows = []
+            
+            # 홈택스 테이블의 다양한 행 선택자
+            row_selectors = [
+                "tr.grid_body_row",  # 원래 선택자
+                "tbody tr",  # 일반적인 테이블 행
+                "tr[class*='row']",  # row가 포함된 클래스
+                ".list_table tr",  # 목록 테이블
+                "[class*='data'] tr"  # data가 포함된 클래스의 tr
+            ]
+            
+            table_rows = []
+            for selector in row_selectors:
+                try:
+                    rows = self.driver.find_elements(By.CSS_SELECTOR, selector)
+                    if rows:
+                        table_rows = rows
+                        debug_log(f"📊 '{selector}' 선택자로 {len(rows)}개 행 발견", "DEBUG")
+                        break
+                except:
+                    continue
+            
+            if not table_rows:
+                debug_log("❌ 테이블 행을 찾을 수 없음", "ERROR")
+                return []
+            
+            for tax_item in tax_data:
+                found_match = False
+                
+                for row_idx, row in enumerate(table_rows):
+                    try:
+                        # 행이 헤더나 구분선이 아닌지 확인
+                        if not row.text.strip() or '---' in row.text:
+                            continue
+                        
+                        # 각 셀 값 추출 (다양한 방법 시도)
+                        cells = row.find_elements(By.TAG_NAME, "td")
+                        if not cells:
+                            continue
+                        
+                        # 헤더 맵이 있으면 사용, 없으면 순서대로
+                        supplier_text = ""
+                        invoice_amount = 0
+                        line_amount = 0
+                        tax_amount = 0
+                        detail_button = None
+                        
+                        # 상호 찾기
+                        if '상호' in headers_map:
+                            supplier_idx = headers_map['상호']
+                            if supplier_idx < len(cells):
+                                supplier_text = cells[supplier_idx].text.strip()
+                        else:
+                            # 텍스트가 있는 첫 번째 셀을 상호로 가정
+                            for cell in cells:
+                                text = cell.text.strip()
+                                if text and not text.isdigit() and '원' not in text:
+                                    supplier_text = text
+                                    break
+                        
+                        # 금액 찾기 (숫자가 포함된 셀들)
+                        amounts = []
+                        for cell in cells:
+                            text = cell.text.strip()
+                            amount = self.parse_amount(text)
+                            if amount > 0:
+                                amounts.append(amount)
+                        
+                        # 합계금액, 공급가액, 세액 추정
+                        if '합계금액' in headers_map and headers_map['합계금액'] < len(cells):
+                            invoice_amount = self.parse_amount(cells[headers_map['합계금액']].text)
+                        elif amounts:
+                            invoice_amount = max(amounts)  # 가장 큰 금액을 합계로 가정
+                        
+                        if '공급가액' in headers_map and headers_map['공급가액'] < len(cells):
+                            line_amount = self.parse_amount(cells[headers_map['공급가액']].text)
+                        elif len(amounts) >= 2:
+                            line_amount = amounts[-2] if amounts[-1] < amounts[-2] else amounts[0]
+                        
+                        if '세액' in headers_map and headers_map['세액'] < len(cells):
+                            tax_amount = self.parse_amount(cells[headers_map['세액']].text)
+                        elif len(amounts) >= 2:
+                            tax_amount = min(amounts)  # 가장 작은 금액을 세액으로 가정
+                        
+                        # 매칭 조건 확인 (유연한 매칭)
+                        # 중요: 엑셀의 "한국공항 매입 세금계산서 목록"은 홈택스에서 받은 정확한 값
+                        # 하지만 화면 표시나 계산 방식에 따라 미세한 차이가 있을 수 있음
+                        
+                        # 공급자명 매칭 (부분 일치도 허용)
+                        supplier_match = False
+                        if supplier_text and tax_item['supplier']:
+                            # 양방향 부분 일치 확인
+                            supplier_match = (tax_item['supplier'] in supplier_text or 
+                                            supplier_text in tax_item['supplier'])
+                        
+                        # 금액 매칭 - 원단위 차이 허용
+                        amount_tolerance = 10  # 10원까지 차이 허용
+                        
+                        # 합계금액 또는 공급가액 중 하나라도 매칭되면 OK
+                        invoice_match = abs(invoice_amount - tax_item['invoice_amount']) <= amount_tolerance
+                        line_match = line_amount > 0 and abs(line_amount - tax_item['line_amount']) <= amount_tolerance
+                        
+                        # 디버깅을 위한 상세 로그
+                        if supplier_match and (invoice_amount > 0 or line_amount > 0):
+                            debug_log(f"💰 금액 비교 - {supplier_text}:", "DEBUG")
+                            debug_log(f"   엑셀 합계: {tax_item['invoice_amount']:,}원 vs 홈택스: {invoice_amount:,}원 (차이: {abs(invoice_amount - tax_item['invoice_amount'])}원)", "DEBUG")
+                            debug_log(f"   엑셀 공급가: {tax_item['line_amount']:,}원 vs 홈택스: {line_amount:,}원 (차이: {abs(line_amount - tax_item['line_amount'])}원)", "DEBUG")
+                        
+                        amount_match = invoice_match or line_match
+                        
+                        if supplier_match and amount_match:
+                            # 홈택스는 주로 행 더블클릭으로 상세보기 가능
+                            debug_log(f"✅ 매칭 발견: {supplier_text}", "INFO")
+                            debug_log(f"   📊 엑셀: 합계 {tax_item['invoice_amount']:,}원, 공급가 {tax_item['line_amount']:,}원", "DEBUG")
+                            debug_log(f"   📊 홈택스: 합계 {invoice_amount:,}원, 공급가 {line_amount:,}원", "DEBUG")
+                            
+                            matching_rows.append({
+                                'tax_data': tax_item,
+                                'row_element': row,
+                                'detail_button': row,  # 행 자체를 클릭 대상으로 설정
+                                'row_index': row_idx
+                            })
+                            
+                            found_match = True
+                            break
+                            
+                    except Exception as e:
+                        debug_log(f"⚠️ 행 {row_idx} 처리 중 오류: {e}", "WARN")
+                        continue
+                
+                if not found_match:
+                    debug_log(f"❌ 매칭 실패: {tax_item['supplier']} (엑셀 합계: {tax_item['invoice_amount']:,}원, 공급가: {tax_item['line_amount']:,}원)", "WARN")
+                    debug_log(f"   💡 팁: 홈택스 화면의 금액과 1-2원 차이가 있을 수 있습니다", "DEBUG")
+                    debug_log(f"   💡 팁: 행 더블클릭으로 상세조회가 가능합니다", "DEBUG")
+            
+            debug_log(f"✅ 총 {len(matching_rows)}개 매칭 발견", "INFO")
+            return matching_rows
+            
+        except Exception as e:
+            debug_log(f"❌ 매칭 행 찾기 실패: {e}", "ERROR")
+            return []
+    
+    def parse_amount(self, text):
+        """금액 텍스트를 숫자로 변환"""
+        if not text:
+            return 0
+        clean_text = re.sub(r'[^\d.-]', '', text.replace(',', ''))
+        try:
+            return int(float(clean_text)) if clean_text else 0
+        except:
+            return 0
+    
+    def get_current_page_number(self):
+        """현재 페이지 번호 확인"""
+        try:
+            # 활성화된 페이지 번호 찾기
+            active_selectors = [
+                ".active[data-index]",  # 활성 페이지
+                "[class*='active'][class*='page']",
+                ".current",
+                "[class*='current'][class*='page']",
+                "strong[class*='page']",  # 일부 사이트는 strong 태그 사용
+                "span.on"  # 홈택스 스타일
+            ]
+            
+            for selector in active_selectors:
+                try:
+                    active_elem = self.driver.find_element(By.CSS_SELECTOR, selector)
+                    page_text = active_elem.text.strip()
+                    if page_text.isdigit():
+                        return int(page_text)
+                except:
+                    continue
+            
+            # 페이지 번호를 찾을 수 없으면 None 반환
+            return None
+            
+        except Exception as e:
+            debug_log(f"⚠️ 현재 페이지 번호 확인 실패: {e}", "DEBUG")
+            return None
+    
+    def process_tax_invoice(self, match_item):
+        """개별 세금계산서 처리"""
+        tax_data = match_item['tax_data']
+        detail_button = match_item['detail_button']
+        
+        try:
+            debug_log(f"📄 처리 시작: {tax_data['supplier']}", "INFO")
+            
+            # 1단계: 상세보기 (홈택스는 행 더블클릭)
+            debug_log("🖱️ 세금계산서 상세 조회 시도...", "DEBUG")
+            original_windows = self.driver.window_handles
+            
+            # 스크롤하여 요소 보이게 하기
+            self.driver.execute_script("arguments[0].scrollIntoView({block: 'center'});", detail_button)
+            time.sleep(1)
+            
+            # 홈택스는 더블클릭으로 상세조회
+            from selenium.webdriver.common.action_chains import ActionChains
+            actions = ActionChains(self.driver)
+            
+            try:
+                # 더블클릭으로 상세 열기
+                debug_log("💡 행 더블클릭으로 상세조회...", "DEBUG")
+                actions.double_click(detail_button).perform()
+                time.sleep(3)
+                
+                # 팝업이나 새 창이 열렸는지 확인
+                new_windows = self.driver.window_handles
+                if len(new_windows) > len(original_windows):
+                    debug_log("✅ 새 창이 열렸습니다", "DEBUG")
+                else:
+                    # 팝업이 같은 창에 열렸을 수 있음
+                    debug_log("💡 같은 창에서 팝업 확인...", "DEBUG")
+            except Exception as e:
+                debug_log(f"⚠️ 더블클릭 실패, 단일 클릭 시도: {e}", "DEBUG")
+                # 단일 클릭 시도
+                try:
+                    detail_button.click()
+                    time.sleep(3)
+                except:
+                    # JavaScript 클릭 시도
+                    self.driver.execute_script("arguments[0].click();", detail_button)
+                    time.sleep(3)
+            
+            # 2단계: 팝업 창에서 출력 버튼 찾기
+            debug_log("🔍 출력 버튼 검색...", "DEBUG")
+            print_button = None
+            
+            # 팝업이 열렸는지 확인
+            popup_opened = False
+            
+            # 같은 창에 팝업이 열린 경우
+            popup_selectors = [
+                "[class*='popup']:visible",
+                "[class*='modal']:visible",
+                "[class*='layer']:visible",
+                "[id*='popup']",
+                "[id*='modal']",
+                "[id*='layer']",
+                "[class*='dialog']"
+            ]
+            
+            for selector in popup_selectors:
+                try:
+                    popup = self.driver.find_element(By.CSS_SELECTOR, selector)
+                    if popup.is_displayed():
+                        popup_opened = True
+                        debug_log(f"✅ 팝업 감지: {selector}", "DEBUG")
+                        break
+                except:
+                    continue
+            
+            # 홈택스 출력 버튼 선택자들
+            print_selectors = [
+                # 원래 선택자들
+                "input[value='출력'][title*='전자']",
+                "input.w2trigger[value='출력']",
+                "button[title*='출력']",
+                "*[id*='trigger'][value='출력']",
+                # 홈택스 특화 선택자들
+                "input[value='인쇄']",
+                "button[value='인쇄']",
+                "[onclick*='print']",
+                "[onclick*='Print']",
+                "img[alt='출력']",
+                "img[alt='인쇄']",
+                "a[title*='출력']",
+                "a[title*='인쇄']",
+                # 추가 선택자
+                "[value='출력']",
+                "[value='인쇄']",
+                "button:contains('출력')",
+                "button:contains('인쇄')"
+            ]
+            
+            for selector in print_selectors:
+                try:
+                    # 일반적인 대기 시간을 짧게 설정
+                    print_button = WebDriverWait(self.driver, 5).until(
+                        EC.element_to_be_clickable((By.CSS_SELECTOR, selector))
+                    )
+                    debug_log(f"✅ 출력 버튼 발견: {selector}", "DEBUG")
+                    break
+                except TimeoutException:
+                    continue
+            
+            # XPath로 텍스트 기반 검색 시도
+            if not print_button:
+                try:
+                    print_button = self.driver.find_element(
+                        By.XPATH, 
+                        "//button[contains(text(), '출력')] | //input[@value='출력'] | //button[contains(text(), '인쇄')] | //input[@value='인쇄']"
+                    )
+                    debug_log("✅ 출력 버튼 발견 (XPath)", "DEBUG")
+                except:
+                    pass
+            
+            if not print_button:
+                debug_log("❌ 출력 버튼을 찾을 수 없음", "ERROR")
+                # 스크린샷 저장 (디버깅용)
+                try:
+                    screenshot_path = os.path.join(self.config.download_base_dir, f"debug_{tax_data['supplier']}.png")
+                    self.driver.save_screenshot(screenshot_path)
+                    debug_log(f"📸 디버그 스크린샷 저장: {screenshot_path}", "DEBUG")
+                except:
+                    pass
+                # 팝업 닫기 시도
+                self.close_popup()
+                return False
+            
+            # 3단계: 출력 버튼 클릭
+            debug_log("🖨️ 출력 버튼 클릭...", "DEBUG")
+            print_button.click()
+            time.sleep(5)
+            
+            # 4단계: 새 탭으로 전환
+            debug_log("🔄 새 탭 전환...", "DEBUG")
+            new_windows = self.driver.window_handles
+            if len(new_windows) > len(original_windows):
+                new_window = [w for w in new_windows if w not in original_windows][0]
+                self.driver.switch_to.window(new_window)
+                debug_log("✅ 새 탭 전환 완료", "DEBUG")
+            else:
+                debug_log("❌ 새 탭이 열리지 않음", "ERROR")
+                # 팝업 닫기 시도
+                self.close_popup()
+                return False
+            
+            # 5단계: 저장 버튼 찾기 및 클릭
+            debug_log("💾 저장 버튼 검색...", "DEBUG")
+            save_button = None
+            
+            # 홈택스 저장 버튼 선택자들
+            save_selectors = [
+                # 원래 선택자들
+                "button[title='저장'][onclick*='exportView']",
+                "button.report_menu_save_button",
+                "button[id*='save']",
+                "*[onclick*='exportView']",
+                # 홈택스 특화 선택자들
+                "button[title='저장']",
+                "input[value='저장']",
+                "button[value='저장']",
+                "[onclick*='save']",
+                "[onclick*='Save']",
+                "img[alt='저장']",
+                "a[title*='저장']",
+                "[class*='save'][class*='btn']",
+                "[id*='save'][id*='btn']"
+            ]
+            
+            for selector in save_selectors:
+                try:
+                    save_button = self.wait.until(
+                        EC.element_to_be_clickable((By.CSS_SELECTOR, selector))
+                    )
+                    debug_log(f"✅ 저장 버튼 발견: {selector}", "DEBUG")
+                    break
+                except TimeoutException:
+                    continue
+            
+            if not save_button:
+                debug_log("❌ 저장 버튼을 찾을 수 없음", "ERROR")
+                self.driver.close()
+                self.driver.switch_to.window(original_windows[0])
+                self.close_popup()
+                return False
+            
+            save_button.click()
+            time.sleep(3)
+            
+            # 6단계: 파일 형식을 PDF로 변경
+            debug_log("📋 파일 형식을 PDF로 변경...", "DEBUG")
+            try:
+                # 파일 형식 선택 요소 찾기
+                format_selectors = [
+                    "select[title='파일형식']",
+                    "select[name*='format']",
+                    "select[id*='format']",
+                    "select[class*='format']"
+                ]
+                
+                format_select = None
+                for selector in format_selectors:
+                    try:
+                        format_select = self.driver.find_element(By.CSS_SELECTOR, selector)
+                        break
+                    except:
+                        continue
+                
+                if format_select:
+                    select = Select(format_select)
+                    # PDF 옵션 찾기
+                    pdf_options = [opt for opt in select.options if 'PDF' in opt.text.upper()]
+                    if pdf_options:
+                        select.select_by_visible_text(pdf_options[0].text)
+                        debug_log("✅ PDF 형식 선택 완료", "DEBUG")
+                    time.sleep(1)
+                else:
+                    debug_log("⚠️ 파일 형식 선택 요소를 찾을 수 없음 (기본값 사용)", "WARN")
+            except Exception as e:
+                debug_log(f"⚠️ 파일 형식 변경 실패: {e}", "WARN")
+            
+            # 7단계: 저장 버튼 클릭
+            debug_log("💾 최종 저장 버튼 클릭...", "DEBUG")
+            final_save_selectors = [
+                # 원래 선택자들
+                "button[onclick*='saveExportFileInfo']",
+                "button[title='저장'].report_view_button",
+                "button:contains('저장')",
+                # 홈택스 특화 선택자들
+                "button.btn_save",
+                "[class*='save'][class*='button']",
+                "input[type='button'][value='저장']",
+                "a[href*='save']",
+                "[onclick*='download']",
+                "[onclick*='Download']"
+            ]
+            
+            saved = False
+            for selector in final_save_selectors:
+                try:
+                    if selector.endswith("('저장')"):
+                        # XPath로 텍스트 검색
+                        buttons = self.driver.find_elements(By.XPATH, "//button[contains(text(), '저장')]")
+                        for btn in buttons:
+                            if btn.is_displayed() and btn.is_enabled():
+                                btn.click()
+                                saved = True
+                                break
+                    else:
+                        final_save_button = self.driver.find_element(By.CSS_SELECTOR, selector)
+                        if final_save_button.is_displayed() and final_save_button.is_enabled():
+                            final_save_button.click()
+                            saved = True
+                            break
+                except:
+                    continue
+                
+                if saved:
+                    debug_log("✅ 최종 저장 버튼 클릭 완료", "DEBUG")
+                    break
+            
+            if not saved:
+                debug_log("⚠️ 최종 저장 버튼을 찾을 수 없음", "WARN")
+            
+            time.sleep(5)  # 다운로드 대기
+            
+            # 8단계: 원래 창으로 돌아가기
+            debug_log("🔙 원래 창으로 복귀...", "DEBUG")
+            self.driver.close()  # 현재 탭 닫기
+            self.driver.switch_to.window(original_windows[0])
+            
+            # 9단계: 팝업창 닫기 (중요!)
+            time.sleep(1)
+            self.close_popup()
+            
+            # 10단계: 다운로드된 파일 이름 변경
+            success = self.rename_downloaded_file(tax_data)
+            
+            if success:
+                debug_log(f"✅ {tax_data['supplier']} 처리 완료", "INFO")
+                return True
+            else:
+                debug_log(f"⚠️ {tax_data['supplier']} 파일명 변경 실패", "WARN")
+                return True  # 다운로드는 성공했으므로 True
+                
+        except Exception as e:
+            debug_log(f"❌ {tax_data['supplier']} 처리 실패: {e}", "ERROR")
+            # 오류 발생 시 원래 창으로 복귀 시도
+            try:
+                if len(self.driver.window_handles) > 1:
+                    self.driver.close()
+                    self.driver.switch_to.window(original_windows[0])
+                self.close_popup()  # 팝업 닫기 시도
+            except:
+                pass
+            return False
+    
+    def rename_downloaded_file(self, tax_data):
+        """다운로드된 파일 이름 변경"""
+        try:
+            # 파일이 완전히 다운로드될 때까지 대기
+            time.sleep(2)
+            
+            # 최근 다운로드된 PDF 파일 찾기
+            download_pattern = os.path.join(self.config.download_base_dir, "*.pdf")
+            pdf_files = glob.glob(download_pattern)
+            
+            # 임시 파일(.crdownload, .tmp) 제외
+            pdf_files = [f for f in pdf_files if not f.endswith(('.crdownload', '.tmp', '.download'))]
+            
+            if not pdf_files:
+                debug_log("❌ 다운로드된 PDF 파일을 찾을 수 없음", "ERROR")
+                return False
+            
+            # 가장 최근 파일 선택
+            latest_file = max(pdf_files, key=os.path.getctime)
+            
+            # 파일이 방금 생성되었는지 확인 (최근 60초 이내)
+            if time.time() - os.path.getctime(latest_file) > 60:
+                debug_log("❌ 최근 다운로드된 파일이 아님", "ERROR")
+                return False
+            
+            # 새 파일명 생성
+            supplier = tax_data['supplier']
+            amount = tax_data['invoice_amount']
+            
+            # 파일명에서 안전하지 않은 문자 제거
+            safe_supplier = re.sub(r'[<>:"/\\|?*]', '_', supplier)
+            # 파일명 길이 제한 (Windows 파일명 제한 고려)
+            if len(safe_supplier) > 50:
+                safe_supplier = safe_supplier[:50] + "..."
+            
+            # 날짜 추가 (선택사항)
+            date_str = datetime.now().strftime("%Y%m%d")
+            new_filename = f"{date_str}_{safe_supplier}_세금계산서_{amount}원.pdf"
+            
+            new_filepath = os.path.join(self.config.download_base_dir, new_filename)
+            
+            # 중복 파일명 처리
+            counter = 1
+            while os.path.exists(new_filepath):
+                base_name = f"{date_str}_{safe_supplier}_세금계산서_{amount}원_({counter})"
+                new_filename = f"{base_name}.pdf"
+                new_filepath = os.path.join(self.config.download_base_dir, new_filename)
+                counter += 1
+            
+            # 파일이 사용 중이 아닐 때까지 대기
+            max_retries = 5
+            for i in range(max_retries):
+                try:
+                    shutil.move(latest_file, new_filepath)
+                    debug_log(f"✅ 파일명 변경: {new_filename}", "INFO")
+                    return True
+                except PermissionError:
+                    if i < max_retries - 1:
+                        debug_log(f"⚠️ 파일 사용 중, 재시도 {i+1}/{max_retries}...", "WARN")
+                        time.sleep(2)
+                    else:
+                        raise
+            
+            return False
+            
+        except Exception as e:
+            debug_log(f"❌ 파일명 변경 실패: {e}", "ERROR")
+            return False
+    
+    def run_automation(self):
+        """전체 자동화 실행"""
+        try:
+            debug_log("🚀 홈택스 세금계산서 PDF 자동화 시작", "INFO")
+            
+            # 엑셀 파일에서 데이터 가져오기
+            debug_log("📊 엑셀 파일에서 세금계산서 데이터 로드 중...", "INFO")
+            excel_file = self.excel_manager.load_excel_file()
+            
+            if not excel_file:
+                debug_log("❌ 엑셀 파일이 필요합니다", "ERROR")
+                return
+            
+            tax_data = self.excel_manager.get_tax_data_from_excel(
+                excel_file, 
+                self.config.sheet_name
+            )
+            
+            if not tax_data:
+                debug_log("❌ 엑셀 파일에서 데이터를 읽을 수 없습니다", "ERROR")
+                return
+            
+            debug_log(f"✅ {len(tax_data)}개 세금계산서 데이터 로드 완료", "INFO")
+            
+            # 부가세 계산 차이 안내
+            print("\n📌 참고사항:")
+            print("- 엑셀의 '한국공항 매입 세금계산서 목록'은 홈택스의 정확한 값입니다")
+            print("- 홈택스 화면과 정확히 일치하는 세금계산서를 찾아 다운로드합니다")
+            print("- 금액은 10원까지의 차이를 허용하여 유연하게 매칭합니다\n")
+            
+            # Chrome 드라이버 설정
+            print("\n💡 Chrome 프로필 옵션:")
+            print("1. 기존 Chrome 프로필 사용 (공인인증서 유지)")
+            print("2. 새 프로필 사용 (깨끗한 상태)")
+            
+            use_profile = input("\n기존 프로필을 사용하시겠습니까? (Y/n): ").strip().lower()
+            use_existing_profile = use_profile != 'n'
+            
+            self.setup_chrome_driver(use_existing_profile)
+            
+            # 홈택스 접속 안내
+            debug_log("🌐 홈택스 접속 안내", "INFO")
+            print("\n" + "="*60)
+            print("📌 다음 단계를 따라주세요:")
+            print("1. Chrome 브라우저가 열립니다")
+            print("2. 홈택스에 수동으로 로그인하세요 (공인인증서)")
+            print("3. 세금계산서 조회 화면까지 이동하세요")
+            print("4. 테이블이 보이는 화면에서 Enter를 누르세요")
+            print("="*60 + "\n")
+            
+            input("⏸️ 준비되셨으면 Enter를 눌러 브라우저를 실행하세요...")
+            
+            # 홈택스 URL로 바로 이동
+            hometax_url = "https://www.hometax.go.kr"
+            self.driver.get(hometax_url)
+            
+            print("\n💡 팁: 로그인 후 다음 경로로 이동하세요:")
+            print("   조회/발급 → 세금계산서 → 매입세금계산서 조회")
+            
+            input("\n⏸️ 세금계산서 목록이 보이는 화면에서 Enter를 누르세요...")
+            
+            # 모든 페이지를 순회하며 처리
+            total_processed = self.navigate_pages(tax_data)
+            
+            # 결과 요약
+            debug_log(f"✅ 자동화 완료! 성공: {total_processed}/{len(tax_data)}", "INFO")
+            debug_log(f"📁 저장 위치: {self.config.download_base_dir}", "INFO")
+            debug_log(f"💡 매칭 기준: 엑셀의 정확한 세금계산서 값 (10원 오차 허용)", "INFO")
+            
+            # 처리되지 않은 항목 표시
+            if total_processed < len(tax_data):
+                unprocessed = []
+                for item in tax_data:
+                    if f"{item['supplier']}_{item['invoice_amount']}" not in self.processed_invoices:
+                        unprocessed.append(f"- {item['supplier']} ({item['invoice_amount']:,}원)")
+                
+                if unprocessed:
+                    debug_log("\n📋 처리되지 않은 항목:", "WARN")
+                    for item in unprocessed[:10]:  # 최대 10개만 표시
+                        print(item)
+                    if len(unprocessed) > 10:
+                        print(f"... 외 {len(unprocessed)-10}개")
+            
+            messagebox.showinfo(
+                "홈택스 자동화 완료", 
+                f"세금계산서 PDF 자동 다운로드가 완료되었습니다!\n\n"
+                f"성공: {total_processed}개\n"
+                f"전체: {len(tax_data)}개\n"
+                f"저장 위치: {self.config.download_base_dir}"
+            )
+            
+        except KeyboardInterrupt:
+            debug_log("⏹️ 사용자에 의해 중단됨", "INFO")
+        except Exception as e:
+            debug_log(f"❌ 자동화 실행 중 오류: {e}", "ERROR")
+        finally:
+            if self.driver:
+                self.driver.quit()
+                debug_log("🔚 브라우저 종료", "INFO")
+
+def main():
+    """메인 함수"""
+    print("🏢 홈택스 세금계산서 PDF 자동 다운로드 시스템")
+    print("=" * 50)
+    print("📌 undetected_chromedriver를 사용하여 안정적으로 작동합니다")
+    print("💡 '한국공항 매입 세금계산서 목록' 시트의 정확한 값을 기준으로 매칭합니다")
+    print("=" * 50)
+    
+    try:
+        # 설정 초기화
+        config = Config()
+        
+        # 자동화 실행
+        automation = TaxInvoiceAutomation(config)
+        automation.run_automation()
+        
+    except Exception as e:
+        print(f"❌ 시스템 오류: {e}")
+        input("⏸️ 아무 키나 누르세요...")
+
+if __name__ == "__main__":
+    main()
